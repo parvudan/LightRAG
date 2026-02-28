@@ -266,6 +266,14 @@ def parse_args() -> argparse.Namespace:
         help="Enable DOCLING document loading engine (default: from env or DEFAULT)",
     )
 
+    # OCR configuration
+    parser.add_argument(
+        "--ocr",
+        action="store_true",
+        default=get_env_value("OCR_ENABLE", False, bool),
+        help="Enable OCR fallback for scanned PDFs and images (default: from env or False)",
+    )
+
     # Conditionally add binding-specific options (Ollama, OpenAI, Azure OpenAI, Gemini)
     # This registers command line arguments (e.g., --openai-llm-temperature)
     # and reads corresponding environment variables (e.g., OPENAI_LLM_TEMPERATURE)
@@ -382,6 +390,26 @@ def parse_args() -> argparse.Namespace:
         args.document_loading_engine = get_env_value(
             "DOCUMENT_LOADING_ENGINE", "DEFAULT"
         )
+
+    # OCR configuration (VLM-based)
+    args.ocr_enable = args.ocr  # unify naming
+    args.ocr_model = get_env_value("OCR_MODEL", None)
+    args.ocr_base_url = get_env_value("OCR_BASE_URL", None)
+    args.ocr_api_key = get_env_value("OCR_API_KEY", None)
+
+    args.ocr_max_pages = get_env_value("OCR_MAX_PAGES", 12, int)
+    args.ocr_dpi = get_env_value("OCR_DPI", 200, int)
+    args.ocr_concurrency = get_env_value("OCR_CONCURRENCY", 2, int)
+    args.ocr_min_chars = get_env_value("OCR_MIN_CHARS", 30, int)
+
+    # If not explicitly set, reuse LLM binding settings by default
+    if args.ocr_base_url is None:
+        args.ocr_base_url = args.llm_binding_host
+    if args.ocr_api_key is None:
+        args.ocr_api_key = args.llm_binding_api_key
+    if args.ocr_model is None:
+        # allow people to reuse their VLM model name via env if they want
+        args.ocr_model = get_env_value("VLM_MODEL", None)
 
     # PDF decryption password
     args.pdf_decrypt_password = get_env_value("PDF_DECRYPT_PASSWORD", None)
