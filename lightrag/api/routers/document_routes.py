@@ -956,12 +956,19 @@ def _convert_with_docling(file_path: Path) -> str:
 
 
 def _build_ocr_config() -> OCRConfig:
+    """
+    Build OCR configuration from global_args.
+    """
+    timeout_val = getattr(global_args, "timeout", 2400)
+    if timeout_val is None:
+        timeout_val = 2400
+
     return OCRConfig(
         enable=bool(getattr(global_args, "ocr_enable", False)),
         model=getattr(global_args, "ocr_model", None),
         base_url=getattr(global_args, "ocr_base_url", global_args.llm_binding_host),
         api_key=getattr(global_args, "ocr_api_key", global_args.llm_binding_api_key),
-        timeout_s=int(getattr(global_args, "timeout", 2400) or 2400),
+        timeout_s=int(timeout_val),
         max_pages=int(getattr(global_args, "ocr_max_pages", 12)),
         dpi=int(getattr(global_args, "ocr_dpi", 200)),
         concurrency=int(getattr(global_args, "ocr_concurrency", 2)),
@@ -1333,7 +1340,7 @@ async def pipeline_enqueue_file(
 
                         # Validate content
                         if not content.strip():
-                            # OCR fallback for scanned PDFs (and any loader that produced empty/whitespace)
+                            # OCR fallback for scanned PDFs (and any loader that produced whitespace)
                             if ext == ".pdf":
                                 ocr_cfg = _build_ocr_config()
                                 if ocr_cfg.enable:
@@ -1359,7 +1366,7 @@ async def pipeline_enqueue_file(
                                                 f"[OCR] OCR failed for {file_path.name}: {ocr_e}"
                                             )
 
-                            # still empty after OCR attempt (or OCR disabled) => original failure behavior
+                            # still empty => original failure behavior
                             if not content.strip():
                                 error_files = [
                                     {
@@ -1582,7 +1589,6 @@ async def pipeline_enqueue_file(
                             )
                             return False, track_id
 
-                        # Images do not require optional deps (PyMuPDF/Pillow); we send bytes directly.
                         content = await ocr_image_file(file_path, ocr_cfg)
 
                     except Exception as e:
@@ -1632,17 +1638,31 @@ async def pipeline_enqueue_file(
             )
             return False, track_id
 
-        # OCR fallback for PDFs that yielded no extracted text at all
+        # OCR fallback for PDFs that yield no extracted text at all
         if (not content) and ext == ".pdf":
             ocr_cfg = _build_ocr_config()
-            if ocr_cfg.enable and is_ocr_deps_available():
-                try:
-                    logger.info(f"[OCR] No text extracted; attempting VLM OCR for PDF: {file_path.name}")
-                    ocr_text = await ocr_pdf(file_path, ocr_cfg)
-                    if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
-                        content = ocr_text
-                except Exception as ocr_e:
-                    logger.warning(f"[OCR] OCR failed for {file_path.name}: {ocr_e}")
+            if ocr_cfg.enable:
+                if not is_ocr_deps_available():
+                    logger.warning(
+                        f"[OCR] OCR enabled but dependencies missing for PDF OCR: {file_path.name}. "
+                        f"Install lightrag-hku[ocr]."
+                    )
+                else:
+                    try:
+                        logger.info(
+                            f"[OCR] No text extracted; attempting VLM OCR for PDF: {file_path.name}"
+                        )
+                        ocr_text = await ocr_pdf(file_path, ocr_cfg)
+                        if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
+                            content = ocr_text
+                        else:
+                            logger.warning(
+                                f"[OCR] OCR produced insufficient text for {file_path.name}"
+                            )
+                    except Exception as ocr_e:
+                        logger.warning(
+                            f"[OCR] OCR failed for {file_path.name}: {ocr_e}"
+                        )
 
         # Insert into the RAG queue
         if content:
