@@ -1690,19 +1690,52 @@ async def pipeline_enqueue_file(
         if content:
             # Check if content contains only whitespace characters
             if not content.strip():
-                error_files = [
-                    {
-                        "file_path": str(file_path.name),
-                        "error_description": "[File Extraction]File contains only whitespace",
-                        "original_error": "File content contains only whitespace characters",
-                        "file_size": file_size,
-                    }
-                ]
-                await rag.apipeline_enqueue_error_documents(error_files, track_id)
-                logger.warning(
-                    f"[File Extraction]File contains only whitespace characters: {file_path.name}"
-                )
-                return False, track_id
+                # OCR fallback for scanned PDFs (and any loader that produced whitespace)
+                if ext == ".pdf":
+                    ocr_cfg = _build_ocr_config()
+                    if ocr_cfg.enable and not ocr_attempted:
+                        ocr_attempted = True
+                        if not is_ocr_deps_available():
+                            logger.warning(
+                                f"[OCR] OCR enabled but dependencies missing for PDF OCR: {file_path.name}. "
+                                f"Install lightrag-hku[ocr]."
+                            )
+                        else:
+                            try:
+                                logger.info(
+                                    f"[OCR] Empty text detected; attempting VLM OCR for PDF: {file_path.name}"
+                                )
+                                ocr_text = await ocr_pdf(file_path, ocr_cfg)
+                                if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
+                                    content = ocr_text
+                                else:
+                                    logger.warning(
+                                        f"[OCR] OCR produced insufficient text for {file_path.name}"
+                                    )
+                            except Exception as ocr_e:
+                                logger.warning(
+                                    f"[OCR] OCR failed for {file_path.name}: {ocr_e}"
+                                )
+
+                # still empty after OCR attempt (or OCR disabled) => original failure behavior
+                if not content.strip():
+                    error_files = [
+                        {
+                            "file_path": str(file_path.name),
+                            "error_description": "[File Extraction]File contains only whitespace",
+                            "original_error": (
+                                "File content contains only whitespace characters (after OCR fallback)"
+                                if ocr_attempted
+                                else "File content contains only whitespace characters"
+                            ),
+                            "file_size": file_size,
+                        }
+                    ]
+                    await rag.apipeline_enqueue_error_documents(error_files, track_id)
+                    logger.warning(
+                        f"[File Extraction]File contains only whitespace characters: {file_path.name}"
+                    )
+                    return False, track_id
 
             try:
                 await rag.apipeline_enqueue_documents(
