@@ -2,6 +2,7 @@
 This module contains all document-related routes for the LightRAG API.
 """
 
+import time
 import asyncio
 from functools import lru_cache
 from lightrag.utils import logger, get_pinyin_sort_key
@@ -1868,6 +1869,26 @@ async def pipeline_index_files(
             success, _ = await pipeline_enqueue_file(rag, file_path, track_id)
             if success:
                 enqueued = True
+            else:
+                # Mark as failed so it can be retried intentionally (and doesn't stay "processing" forever)
+                filename = file_path.name
+                doc_id = compute_mdhash_id(filename, prefix="doc-")
+                now = time.time()
+                try:
+                    await rag.doc_status.upsert(
+                        {
+                            doc_id: {
+                                "id": doc_id,
+                                "file_path": filename,
+                                "status": DocStatus.FAILED.value,
+                                "track_id": track_id,
+                                "updated_at": now,
+                            }
+                        }
+                    )
+                except Exception:
+                    # Don't block indexing on status persistence failures
+                    pass
 
         # Process the queue only if at least one file was successfully enqueued
         if enqueued:
@@ -1928,14 +1949,36 @@ async def run_scanning_process(
             for file_path in new_files:
                 filename = file_path.name
                 existing_doc_data = await rag.doc_status.get_doc_by_file_path(filename)
+                status = (existing_doc_data or {}).get("status")
 
-                if existing_doc_data and existing_doc_data.get("status") == "processed":
-                    # File is already PROCESSED, skip it with warning
+                # Skip docs that are already processed OR currently being processed
+                if status in {DocStatus.PROCESSED.value, DocStatus.PROCESSING.value}:
                     processed_files.append(filename)
-                    logger.warning(f"Skipping already processed file: {filename}")
-                else:
-                    # File is new or in non-PROCESSED status, add to processing list
-                    valid_files.append(file_path)
+                    logger.warning(f"Skipping already {status} file: {filename}")
+                    continue
+
+                # Mark as processing to prevent duplicate enqueues during long OCR / concurrent scans
+                doc_id = compute_mdhash_id(filename, prefix="doc-")
+                now = time.time()
+                created_at = (existing_doc_data or {}).get("created_at", now)
+                try:
+                    await rag.doc_status.upsert(
+                        {
+                            doc_id: {
+                                "id": doc_id,
+                                "file_path": filename,
+                                "status": DocStatus.PROCESSING.value,
+                                "track_id": track_id,
+                                "created_at": created_at,
+                                "updated_at": now,
+                            }
+                        }
+                    )
+                except Exception as e:
+                    logger.warning(f"Failed to mark file as processing, skipping {filename}: {e}")
+                    continue
+
+                valid_files.append(file_path)
 
             # Process valid files (new files + non-PROCESSED status files)
             if valid_files:
