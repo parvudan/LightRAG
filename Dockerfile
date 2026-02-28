@@ -41,6 +41,8 @@ RUN mkdir -p /root/.local/share/uv
 COPY pyproject.toml .
 COPY setup.py .
 COPY uv.lock .
+# Minimal package copy so setuptools can import lightrag to read dynamic version
+COPY lightrag/__init__.py ./lightrag/__init__.py
 
 # Install base, API, offline, and OCR extras without the project to improve caching
 RUN --mount=type=cache,target=/root/.local/share/uv \
