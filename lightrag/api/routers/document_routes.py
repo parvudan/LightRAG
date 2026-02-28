@@ -963,16 +963,31 @@ def _build_ocr_config() -> OCRConfig:
     if timeout_val is None:
         timeout_val = 2400
 
+    max_pages = int(getattr(global_args, "ocr_max_pages", 12))
+    dpi = int(getattr(global_args, "ocr_dpi", 200))
+    concurrency = int(getattr(global_args, "ocr_concurrency", 2))
+    min_chars = int(getattr(global_args, "ocr_min_chars", 30))
+
+    # Clamp to sane minimums
+    if max_pages < 1:
+        max_pages = 1
+    if dpi < 72:
+        dpi = 72
+    if concurrency < 1:
+        concurrency = 1
+    if min_chars < 1:
+        min_chars = 1
+
     return OCRConfig(
         enable=bool(getattr(global_args, "ocr_enable", False)),
         model=getattr(global_args, "ocr_model", None),
         base_url=getattr(global_args, "ocr_base_url", global_args.llm_binding_host),
         api_key=getattr(global_args, "ocr_api_key", global_args.llm_binding_api_key),
         timeout_s=int(timeout_val),
-        max_pages=int(getattr(global_args, "ocr_max_pages", 12)),
-        dpi=int(getattr(global_args, "ocr_dpi", 200)),
-        concurrency=int(getattr(global_args, "ocr_concurrency", 2)),
-        min_chars=int(getattr(global_args, "ocr_min_chars", 30)),
+        max_pages=max_pages,
+        dpi=dpi,
+        concurrency=concurrency,
+        min_chars=min_chars,
     )
 
 
@@ -1238,6 +1253,7 @@ async def pipeline_enqueue_file(
         track_id = generate_track_id("unknown")
 
     try:
+        ocr_attempted = False
         content = ""
         ext = file_path.suffix.lower()
         file_size = 0
@@ -1343,7 +1359,7 @@ async def pipeline_enqueue_file(
                             # OCR fallback for scanned PDFs (and any loader that produced whitespace)
                             if ext == ".pdf":
                                 ocr_cfg = _build_ocr_config()
-                                if ocr_cfg.enable:
+                                if ocr_cfg.enable and not ocr_attempted:
                                     if not is_ocr_deps_available():
                                         logger.warning(
                                             f"[OCR] OCR enabled but dependencies missing for PDF OCR: {file_path.name}. "
@@ -1354,6 +1370,7 @@ async def pipeline_enqueue_file(
                                             logger.info(
                                                 f"[OCR] Empty text detected; attempting VLM OCR for PDF: {file_path.name}"
                                             )
+                                            ocr_attempted = True
                                             ocr_text = await ocr_pdf(file_path, ocr_cfg)
                                             if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
                                                 content = ocr_text
@@ -1372,7 +1389,11 @@ async def pipeline_enqueue_file(
                                     {
                                         "file_path": str(file_path.name),
                                         "error_description": "[File Extraction]File contains only whitespace",
-                                        "original_error": "File content contains only whitespace characters (after OCR fallback)",
+                                        "original_error": (
+                                            "File content contains only whitespace characters (after OCR fallback)"
+                                            if ocr_attempted
+                                            else "File content contains only whitespace characters"
+                                        ),
                                         "file_size": file_size,
                                     }
                                 ]
@@ -1641,7 +1662,8 @@ async def pipeline_enqueue_file(
         # OCR fallback for PDFs that yield no extracted text at all
         if (not content) and ext == ".pdf":
             ocr_cfg = _build_ocr_config()
-            if ocr_cfg.enable:
+            if ocr_cfg.enable and not ocr_attempted:
+                ocr_attempted = True
                 if not is_ocr_deps_available():
                     logger.warning(
                         f"[OCR] OCR enabled but dependencies missing for PDF OCR: {file_path.name}. "
