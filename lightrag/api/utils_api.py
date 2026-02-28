@@ -342,6 +342,31 @@ def display_splash_screen(args: argparse.Namespace) -> None:
     ASCIIColors.yellow(f"{args.enable_llm_cache}")
     ASCIIColors.white("    └─ LLM Cache for Extraction Enabled: ", end="")
     ASCIIColors.yellow(f"{args.enable_llm_cache_for_extract}")
+    
+    # OCR Configuration (VLM-based)
+    ocr_enabled = bool(getattr(args, "ocr_enable", False))
+    ocr_model = getattr(args, "ocr_model", None) or getattr(args, "vlm_model", None)
+    ocr_base_url = getattr(args, "ocr_base_url", None)
+
+    ASCIIColors.magenta("\n🖼️ OCR Configuration:")
+    ASCIIColors.white("    ├─ Enabled: ", end="")
+    ASCIIColors.yellow(f"{ocr_enabled}")
+    ASCIIColors.white("    ├─ Model: ", end="")
+    ASCIIColors.yellow(f"{ocr_model if ocr_model else 'Not Set'}")
+
+    # Base URL is useful for debugging; print only if set
+    if ocr_base_url:
+        ASCIIColors.white("    ├─ Base URL: ", end="")
+        ASCIIColors.yellow(f"{ocr_base_url}")
+
+    ASCIIColors.white("    ├─ Max Pages: ", end="")
+    ASCIIColors.yellow(f"{getattr(args, 'ocr_max_pages', 12)}")
+    ASCIIColors.white("    ├─ DPI: ", end="")
+    ASCIIColors.yellow(f"{getattr(args, 'ocr_dpi', 200)}")
+    ASCIIColors.white("    ├─ Concurrency: ", end="")
+    ASCIIColors.yellow(f"{getattr(args, 'ocr_concurrency', 2)}")
+    ASCIIColors.white("    └─ Min Chars: ", end="")
+    ASCIIColors.yellow(f"{getattr(args, 'ocr_min_chars', 30)}")
 
     # Embedding Configuration
     ASCIIColors.magenta("\n📊 Embedding Configuration:")
