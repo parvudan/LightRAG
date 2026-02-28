@@ -31,6 +31,14 @@ from lightrag.utils import (
 from lightrag.api.utils_api import get_combined_auth_dependency
 from ..config import global_args
 
+from lightrag.api.ocr import (
+    OCRConfig,
+    is_ocr_deps_available,
+    is_text_sufficient,
+    ocr_image_file,
+    ocr_pdf,
+)
+
 
 @lru_cache(maxsize=1)
 def _is_docling_available() -> bool:
@@ -947,6 +955,20 @@ def _convert_with_docling(file_path: Path) -> str:
     return result.document.export_to_markdown()
 
 
+def _build_ocr_config() -> OCRConfig:
+    return OCRConfig(
+        enable=bool(getattr(global_args, "ocr_enable", False)),
+        model=getattr(global_args, "ocr_model", None),
+        base_url=getattr(global_args, "ocr_base_url", global_args.llm_binding_host),
+        api_key=getattr(global_args, "ocr_api_key", global_args.llm_binding_api_key),
+        timeout_s=int(getattr(global_args, "timeout", 2400) or 2400),
+        max_pages=int(getattr(global_args, "ocr_max_pages", 12)),
+        dpi=int(getattr(global_args, "ocr_dpi", 200)),
+        concurrency=int(getattr(global_args, "ocr_concurrency", 2)),
+        min_chars=int(getattr(global_args, "ocr_min_chars", 30)),
+    )
+
+
 def _extract_pdf_pypdf(file_bytes: bytes, password: str = None) -> str:
     """Extract PDF content using pypdf (synchronous).
 
@@ -1310,22 +1332,48 @@ async def pipeline_enqueue_file(
                         content = file.decode("utf-8")
 
                         # Validate content
-                        if not content or len(content.strip()) == 0:
-                            error_files = [
-                                {
-                                    "file_path": str(file_path.name),
-                                    "error_description": "[File Extraction]Empty file content",
-                                    "original_error": "File contains no content or only whitespace",
-                                    "file_size": file_size,
-                                }
-                            ]
-                            await rag.apipeline_enqueue_error_documents(
-                                error_files, track_id
-                            )
-                            logger.error(
-                                f"[File Extraction]Empty content in file: {file_path.name}"
-                            )
-                            return False, track_id
+                        if not content.strip():
+                            # OCR fallback for scanned PDFs (and any loader that produced empty/whitespace)
+                            if ext == ".pdf":
+                                ocr_cfg = _build_ocr_config()
+                                if ocr_cfg.enable:
+                                    if not is_ocr_deps_available():
+                                        logger.warning(
+                                            f"[OCR] OCR enabled but dependencies missing for PDF OCR: {file_path.name}. "
+                                            f"Install lightrag-hku[ocr]."
+                                        )
+                                    else:
+                                        try:
+                                            logger.info(
+                                                f"[OCR] Empty text detected; attempting VLM OCR for PDF: {file_path.name}"
+                                            )
+                                            ocr_text = await ocr_pdf(file_path, ocr_cfg)
+                                            if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
+                                                content = ocr_text
+                                            else:
+                                                logger.warning(
+                                                    f"[OCR] OCR produced insufficient text for {file_path.name}"
+                                                )
+                                        except Exception as ocr_e:
+                                            logger.warning(
+                                                f"[OCR] OCR failed for {file_path.name}: {ocr_e}"
+                                            )
+
+                            # still empty after OCR attempt (or OCR disabled) => original failure behavior
+                            if not content.strip():
+                                error_files = [
+                                    {
+                                        "file_path": str(file_path.name),
+                                        "error_description": "[File Extraction]File contains only whitespace",
+                                        "original_error": "File content contains only whitespace characters (after OCR fallback)",
+                                        "file_size": file_size,
+                                    }
+                                ]
+                                await rag.apipeline_enqueue_error_documents(error_files, track_id)
+                                logger.warning(
+                                    f"[File Extraction]File contains only whitespace characters: {file_path.name}"
+                                )
+                                return False, track_id
 
                         # Check if content looks like binary data string representation
                         if content.startswith("b'") or content.startswith('b"'):
@@ -1514,6 +1562,46 @@ async def pipeline_enqueue_file(
                         )
                         return False, track_id
 
+                case ".png" | ".jpg" | ".jpeg" | ".tif" | ".tiff" | ".bmp" | ".webp":
+                    try:
+                        ocr_cfg = _build_ocr_config()
+                        if not ocr_cfg.enable:
+                            error_files = [
+                                {
+                                    "file_path": str(file_path.name),
+                                    "error_description": "[File Extraction]Unsupported image without OCR enabled",
+                                    "original_error": "Image files require OCR. Set OCR_ENABLE=true or use --ocr.",
+                                    "file_size": file_size,
+                                }
+                            ]
+                            await rag.apipeline_enqueue_error_documents(
+                                error_files, track_id
+                            )
+                            logger.error(
+                                f"[File Extraction]Image file requires OCR but OCR is disabled: {file_path.name}"
+                            )
+                            return False, track_id
+
+                        # Images do not require optional deps (PyMuPDF/Pillow); we send bytes directly.
+                        content = await ocr_image_file(file_path, ocr_cfg)
+
+                    except Exception as e:
+                        error_files = [
+                            {
+                                "file_path": str(file_path.name),
+                                "error_description": "[File Extraction]Image OCR processing error",
+                                "original_error": f"Failed to OCR image: {str(e)}",
+                                "file_size": file_size,
+                            }
+                        ]
+                        await rag.apipeline_enqueue_error_documents(
+                            error_files, track_id
+                        )
+                        logger.error(
+                            f"[File Extraction]Error OCR processing image {file_path.name}: {str(e)}"
+                        )
+                        return False, track_id
+
                 case _:
                     error_files = [
                         {
@@ -1543,6 +1631,18 @@ async def pipeline_enqueue_file(
                 f"[File Extraction]Unexpected error during {file_path.name} extracting: {str(e)}"
             )
             return False, track_id
+
+        # OCR fallback for PDFs that yielded no extracted text at all
+        if (not content) and ext == ".pdf":
+            ocr_cfg = _build_ocr_config()
+            if ocr_cfg.enable and is_ocr_deps_available():
+                try:
+                    logger.info(f"[OCR] No text extracted; attempting VLM OCR for PDF: {file_path.name}")
+                    ocr_text = await ocr_pdf(file_path, ocr_cfg)
+                    if is_text_sufficient(ocr_text, ocr_cfg.min_chars):
+                        content = ocr_text
+                except Exception as ocr_e:
+                    logger.warning(f"[OCR] OCR failed for {file_path.name}: {ocr_e}")
 
         # Insert into the RAG queue
         if content:
